@@ -10,18 +10,21 @@ use Surface\NutsAndBolts\FormatSpec;
 use Surface\Contracts\Graphics\Picture;
 use Surface\Contracts\Engines\Capability;
 use Surface\Contracts\Engines\GlyphEngine;
+use Surface\Contracts\Engines\ImageEngine;
 use Surface\Contracts\Engines\FrameOutcome;
 use Surface\Engines\RenderingEngineAdapter;
 use Surface\Contracts\Engines\DrawingSurface;
 use Surface\Contracts\Engines\EngineException;
+use Surface\Contracts\Images\ImageException;
 use Surface\Contracts\Engines\GlyphCapability;
+use Surface\Contracts\Engines\ImageCapability;
 
 /**
  * ThorVG as an engine: it keeps a scene of its own for each frame and draws into premultiplied memory, its own or
  * memory a surface lends it. A request whose frame holds its last draw is drawn by changing only what differs, and
  * ThorVG answers the regions it redrew.
  */
-class ThorVGEngine extends RenderingEngineAdapter implements GlyphEngine
+class ThorVGEngine extends RenderingEngineAdapter implements GlyphEngine, ImageEngine
 {
     /** @var WeakMap<Picture, ThorVGPicture> each picture compiled, for as long as the picture lives */
     public readonly WeakMap $kept;
@@ -59,6 +62,13 @@ class ThorVGEngine extends RenderingEngineAdapter implements GlyphEngine
     {
         return match ($capability) {
             GlyphCapability::RUNS, GlyphCapability::MASKS => true,
+        };
+    }
+
+    public function supportsImages(ImageCapability $capability): bool
+    {
+        return match ($capability) {
+            ImageCapability::IMAGES, ImageCapability::TRANSFORMS, ImageCapability::SIZE, ImageCapability::SAMPLING => true,
         };
     }
 
@@ -113,6 +123,19 @@ class ThorVGEngine extends RenderingEngineAdapter implements GlyphEngine
         }
 
         return new FrameResponse($frame, FrameOutcome::DRAWN, $changed, $missed);
+    }
+
+    /**
+     * Reports each image left out because its pixels could not be had.
+     *
+     * @param list<ImageException> $refused
+     */
+    public function reportRefused(array $refused): void
+    {
+        foreach($refused as $failure)
+        {
+            $this->report("The thorvg engine leaves out an image: {$failure->getMessage()}", $failure);
+        }
     }
 
     /**

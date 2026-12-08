@@ -11,10 +11,10 @@ use Surface\NutsAndBolts\FaceMetrics;
 use Surface\NutsAndBolts\FontRequest;
 use Surface\NutsAndBolts\FontSource;
 use Surface\NutsAndBolts\GlyphMask;
+use Surface\NutsAndBolts\GlyphMemory;
 use Surface\NutsAndBolts\OutlineMemory;
+use Surface\NutsAndBolts\PathMemory;
 use Surface\NutsAndBolts\ShapedMemory;
-use Surface\Typography\Drivers\PHP\PHPMemory;
-use Surface\Typography\Drivers\PHP\PHPOwned;
 use Surface\Typography\Font;
 use Surface\Typography\Typography;
 
@@ -240,6 +240,8 @@ function configurePhpTypography(array $files): void
         'face' => 'php',
         'typesetter' => 'php',
         'rasterizer' => 'php',
+        'breaker' => 'php',
+        'orderer' => 'php',
         'files' => $files,
     ]);
 }
@@ -249,14 +251,19 @@ function typesetRun(string $text, string $family, float $size = 100.0): GlyphRun
     return Typography::set($text, new Font(new FontRequest([$family]), $size), 'en-US')->runs()[0];
 }
 
-/** @return array{FFI\CData, int} */
+/**
+ * Bytes a ThorVG canvas holds as its target, padded to whole pixels, and their address, good for as long as it is held.
+ *
+ * @return array{Tvg_Canvas, int}
+ */
 function heldFixtureBytes(string $bytes): array
 {
-    $ffi = FFI::cdef();
-    $memory = $ffi->new('uint8_t['.max(1, strlen($bytes)).']');
-    FFI::memcpy($memory, $bytes, strlen($bytes));
+    $pixels = intdiv(strlen($bytes), 4) + 1; // always padded: ThorVG's binding takes no literal string
+    $memory = tvg_swcanvas_create(TVG_ENGINE_OPTION_DEFAULT);
+    tvg_swcanvas_set_target($memory, str_pad($bytes, $pixels * 4, "\0"), $pixels, $pixels, 1, TVG_COLORSPACE_ARGB8888) === TVG_RESULT_SUCCESS
+        || throw new RuntimeException('ThorVG did not hold the bytes.');
 
-    return [$memory, $ffi->cast('uintptr_t', $ffi->cast('uint8_t*', FFI::addr($memory)))->cdata];
+    return [$memory, tvg_swcanvas_get_target_address($memory)];
 }
 
 function singleGlyphShapedRun(): ShapedRun
@@ -267,15 +274,9 @@ function singleGlyphShapedRun(): ShapedRun
 
         public function __construct()
         {
-            $rec = PHPMemory::owned('int32_t', 6);
-            $rec[0] = 1;
-            $rec[1] = 0;
-            $rec[2] = 640;
-            $rec[3] = 0;
-            $rec[4] = 0;
-            $rec[5] = 0;
-            $base = PHPMemory::first($rec, 'int32_t');
-            $owner = new PHPOwned($rec);
+            // glyph, cluster, x and y advance, x and y offset
+            [$record, $base] = heldFixtureBytes(pack('l6', 1, 0, 640, 0, 0, 0));
+            $owner = (object) ['memory' => $record];
             $this->memory = new ShapedMemory(
                 count: 1,
                 glyphs: $base,
@@ -321,7 +322,7 @@ function bitmapRun(int $width, int $height, int $left = 0, int $top = 0, float $
 {
     configurePhpTypography([]);
     [$bytes, $address] = heldFixtureBytes(str_repeat(chr($coverage), $width * $height));
-    $owner = new PHPOwned($bytes);
+    $owner = (object) ['memory' => $bytes];
     $lent = new GlyphMask($address, $width, $height, $width, $left, $top, MaskDepth::ONE_BYTE, 255, $owner);
 
     $face = new class($lent, $size) implements FontFace
@@ -388,7 +389,7 @@ function nestedSquaresRun(FillRule $rule, float $size = 100.0): GlyphRun
     [$xy, $xyAt] = heldFixtureBytes(pack('s16', 0, 0, 400, 0, 400, 400, 0, 400, 100, 100, 300, 100, 300, 300, 100, 300));
     [$tags, $tagsAt] = heldFixtureBytes("\x01\x01\x01\x01\x01\x01\x01\x01");
     [$ends, $endsAt] = heldFixtureBytes(pack('S2', 3, 7));
-    $owner = new PHPOwned([$xy, $tags, $ends]);
+    $owner = (object) ['memory' => [$xy, $tags, $ends]];
     $outline = new OutlineMemory(
         points: 8,
         contours: 2,
@@ -461,4 +462,119 @@ function nestedSquaresRun(FillRule $rule, float $size = 100.0): GlyphRun
     $typesetter->keepOutline($face, 1, $outline);
 
     return $typesetter->place(singleGlyphShapedRun(), 0, 1, $face, $size, 0.0, 50.0);
+}
+
+function countingRun(GlyphRun $inner): GlyphRun
+{
+    return new class($inner) implements GlyphRun
+    {
+        public int $outlineCalls = 0;
+
+        public int $maskCalls = 0;
+
+        public function __construct(private readonly GlyphRun $inner) {}
+
+        public function face(): FontFace
+        {
+            return $this->inner->face();
+        }
+
+        public function size(): float
+        {
+            return $this->inner->size();
+        }
+
+        public function memory(): GlyphMemory
+        {
+            return $this->inner->memory();
+        }
+
+        public function source(): FontSource
+        {
+            return $this->inner->source();
+        }
+
+        public function count(): int
+        {
+            return $this->inner->count();
+        }
+
+        public function box(): ?array
+        {
+            return $this->inner->box();
+        }
+
+        public function outline(FillRule $rule): ?PathMemory
+        {
+            $this->outlineCalls++;
+
+            return $this->inner->outline($rule);
+        }
+
+        public function mask(float $scale, MaskDepth $depth): ?GlyphMask
+        {
+            $this->maskCalls++;
+
+            return $this->inner->mask($scale, $depth);
+        }
+    };
+}
+
+function paddedStrideMaskRun(int $width, int $height, int $extraStride = 4): GlyphRun
+{
+    $inner = bitmapRun($width, $height, left: 0, top: 0);
+
+    return new class($inner, $width, $height, $extraStride) implements GlyphRun
+    {
+        public function __construct(
+            private readonly GlyphRun $inner,
+            private readonly int $w,
+            private readonly int $h,
+            private readonly int $extraStride,
+        ) {}
+
+        public function face(): FontFace
+        {
+            return $this->inner->face();
+        }
+
+        public function size(): float
+        {
+            return $this->inner->size();
+        }
+
+        public function memory(): GlyphMemory
+        {
+            return $this->inner->memory();
+        }
+
+        public function source(): FontSource
+        {
+            return $this->inner->source();
+        }
+
+        public function count(): int
+        {
+            return $this->inner->count();
+        }
+
+        public function box(): ?array
+        {
+            return $this->inner->box();
+        }
+
+        public function outline(FillRule $rule): ?PathMemory
+        {
+            return null;
+        }
+
+        public function mask(float $scale, MaskDepth $depth): ?GlyphMask
+        {
+            $bpp = $depth === MaskDepth::FOUR_BYTES ? 4 : 1;
+            $stride = $this->w * $bpp + $this->extraStride;
+            [$buf, $at] = heldFixtureBytes(str_repeat("\xFF", $stride * $this->h));
+
+            return new GlyphMask($at, $this->w, $this->h, $stride, 0, 0, $depth, 255, (object) ['memory' => [$buf]]);
+        }
+    };
 }

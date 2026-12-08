@@ -8,6 +8,7 @@ use Surface\Contracts\Graphics\Picture;
 use Surface\Contracts\Engines\Capability;
 use Surface\Contracts\Graphics\SceneReader;
 use Surface\Contracts\Engines\EngineCapability;
+use Surface\Contracts\Images\ImageException;
 
 /**
  * One request's walk over a frame's kept scene, bringing it up to date with the lists. A node is kept for each group
@@ -18,8 +19,9 @@ use Surface\Contracts\Engines\EngineCapability;
  *   a moved one moved;
  * - a group's transform, by its six numbers, and its opacity;
  * - a group's clip, by the Outline object: a group whose clip changed is made again, with all it holds;
- * - a picture, by its object: a picture never changes once recorded, so a node for it is a duplicate of its compiled
- *   scene, made once (or per scale / fractional group offset when the picture carries glyph masks).
+ * - a picture, by its object: a picture never changes once recorded, so a node for it is instantiated once from its
+ *   compiled scene at the frame's scale, and any glyph mask slots update only their subpixel snap transform when an
+ *   enclosing group's fractional offset changes.
  *
  * A request that adds, changes or removes a clip on a kept node is drawn full: ThorVG's partial redraw does not see
  * every clip change, and which ones it misses depends on how it fast-tracks the clipper.
@@ -31,6 +33,12 @@ class ThorVGWalker implements SceneReader
 {
     /** @var array<string, EngineCapability> */
     protected array $missed = [];
+
+    /** @var list<ImageException> */
+    protected array $refused = [];
+
+    /** @var array<int, ThorVGPixels> the images' pixels the scene borrows once the walk is finished, by object id */
+    protected array $pixels = [];
 
     /** Whether a clip on a kept node was added, changed or removed. */
     protected bool $clipChanged = false;
@@ -45,7 +53,8 @@ class ThorVGWalker implements SceneReader
     public function __construct(
         protected readonly ThorVGNode $root,
         protected readonly WeakMap $kept,
-        protected readonly float $scale = 1.0,
+        protected readonly float $scale,
+        protected readonly int $colorspace,
     ) {
         $this->open = [[$root, [], [], [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]]];
     }
@@ -54,6 +63,18 @@ class ThorVGWalker implements SceneReader
     public function missed(): array
     {
         return array_values($this->missed);
+    }
+
+    /** @return list<ImageException> why each image a picture compiled in this walk left out had no pixels */
+    public function refused(): array
+    {
+        return $this->refused;
+    }
+
+    /** @return array<int, ThorVGPixels> the images' pixels the scene borrows once the walk is finished */
+    public function pixels(): array
+    {
+        return $this->pixels;
     }
 
     public function clipChanged(): bool
@@ -137,7 +158,7 @@ class ThorVGWalker implements SceneReader
         $cumulative = $this->open[$last][3];
         if(ThorVGCompiler::isPureTranslation($cumulative))
         {
-            $snap = true;
+            $groupPure = true;
             $dx = $cumulative[4] * $this->scale;
             $dy = $cumulative[5] * $this->scale;
             $groupFx = $dx - floor($dx);
@@ -150,48 +171,36 @@ class ThorVGWalker implements SceneReader
             {
                 $groupFy = 0.0;
             }
-            $cacheable = $groupFx === 0.0 && $groupFy === 0.0;
-            $maskKey = $cacheable
-                ? "{$this->scale}:0:0"
-                : sprintf('%.17g:%.17g:%.17g', $this->scale, $groupFx, $groupFy);
         }
         else
         {
-            $snap = false;
+            $groupPure = false;
             $groupFx = 0.0;
             $groupFy = 0.0;
-            $cacheable = true;
-            $maskKey = "{$this->scale}:free";
         }
 
-        $fresh = null;
-        if(isset($this->kept[$picture]))
+        $compiled = $this->kept[$picture] ??= ThorVGCompiler::compile($picture, $this->scale, $this->colorspace);
+        $this->missed += $compiled->missedFor($picture, $this->scale, $this->colorspace);
+        array_push($this->refused, ...$compiled->takeRefused());
+        foreach($compiled->pixelsFor($picture, $this->scale, $this->colorspace) as $pixels)
         {
-            $compiled = $this->kept[$picture];
-        }
-        else
-        {
-            $compiled = ThorVGCompiler::compile($picture, $this->scale, $snap, $groupFx, $groupFy, $cacheable ? $maskKey : null);
-            $this->kept[$picture] = $compiled;
-            $fresh = $compiled->template;
+            $this->pixels[spl_object_id($pixels)] = $pixels;
         }
 
-        $this->missed += $compiled->missed;
         $key = $this->meet($picture);
-        $nodeMaskKey = $compiled->hasMasks ? $maskKey : null;
         $kept = $this->open[$last][0]->children[$key] ?? null;
-        if(! is_null($kept) && $kept->maskKey === $nodeMaskKey)
+        if(! is_null($kept))
         {
+            $kept->snapMasks($this->scale, $groupPure, $groupFx, $groupFy);
             $this->open[$last][1][$key] = $kept;
 
             return;
         }
 
-        $template = $fresh ?? ($compiled->hasMasks
-            ? $compiled->templateFor($picture, $this->scale, $snap, $groupFx, $groupFy, $maskKey, $cacheable)
-            : $compiled->template);
-        $duplicate = ThorVGCompiler::made(tvg_paint_duplicate($template), 'tvg_paint_duplicate');
-        $this->open[$last][1][$key] = new ThorVGNode($picture, $duplicate, $duplicate, maskKey: $nodeMaskKey);
+        [$scene, $slots] = $compiled->instantiate($picture, $this->scale, $this->colorspace);
+        $node = new ThorVGNode($picture, $scene, $scene, maskSlots: $slots);
+        $node->snapMasks($this->scale, $groupPure, $groupFx, $groupFy);
+        $this->open[$last][1][$key] = $node;
     }
 
     /** The key of $of among the children of the node open now, counting each time the same object is met. */

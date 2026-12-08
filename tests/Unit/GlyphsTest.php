@@ -2,22 +2,28 @@
 
 declare(strict_types=1);
 
+use Jovian\Rendering\ThorVG\Engine\ThorVGCompiler;
 use Surface\Contracts\Engines\Capability;
 use Surface\Contracts\Engines\FrameHolds;
 use Surface\Contracts\Engines\GlyphCapability;
 use Surface\Contracts\Engines\GlyphEngine;
+use Surface\Contracts\Engines\Mail\CapabilityMissing;
+use Surface\Contracts\Graphics\GlyphReader;
 use Surface\Contracts\Graphics\Painter;
+use Surface\Contracts\Graphics\PictureReader;
 use Surface\Contracts\NutsAndBolts\FillRule;
 use Surface\NutsAndBolts\Affine;
 use Surface\NutsAndBolts\LinearGradient;
 
-it('implements GlyphEngine and supports runs and masks while still reporting no quadratic path segments', function (): void {
+it('implements GlyphEngine, uses a GlyphReader compiler, and supports runs and masks while still reporting no quadratic path segments', function (): void {
     $engine = engine();
 
     expect($engine)->toBeInstanceOf(GlyphEngine::class)
         ->and($engine->supportsGlyphs(GlyphCapability::RUNS))->toBeTrue()
         ->and($engine->supportsGlyphs(GlyphCapability::MASKS))->toBeTrue()
-        ->and($engine->supports(Capability::QUADRATIC_SEGMENTS))->toBeFalse();
+        ->and($engine->supports(Capability::QUADRATIC_SEGMENTS))->toBeFalse()
+        ->and(is_subclass_of(ThorVGCompiler::class, GlyphReader::class))->toBeTrue()
+        ->and(is_subclass_of(ThorVGCompiler::class, PictureReader::class))->toBeTrue();
 });
 
 it('draws TrueType quadratic runs via masks without missing QUADRATIC_SEGMENTS, and straight runs via outlines', function (): void {
@@ -188,4 +194,97 @@ it('draws empty whitespace runs cleanly with no missed capabilities', function (
     } finally {
         @unlink($path);
     }
+});
+
+it('snaps a mask under a group moving by fractions of a pixel without recompiling the picture or re-requesting the mask', function (): void {
+    $path = writeTempFont(testTrueTypeFont('SnapMoveTTF'), 'ttf');
+    try {
+        configurePhpTypography([$path]);
+        $outlineSpy = countingRun(typesetRun('A', 'SnapMoveTTF', 20.0));
+        $maskSpy = countingRun(bitmapRun(4, 4, left: 0, top: 0));
+        // Both an outline run and a mask run live in the same picture: recompiling would increment both counters.
+        $picture = recorder()->record(fn (Painter $p) => $p
+            ->glyphs($outlineSpy, blue())
+            ->glyphs($maskSpy, red()));
+
+        $holder = recorder()->group()->setTransform(Affine::translation(15.1, 25.2));
+        $holder->add($picture);
+        $root = recorder()->group()->add($holder);
+
+        $frame = frame(1.0);
+        held($frame, FrameHolds::NOTHING, list_of($root));
+        expect($outlineSpy->outlineCalls)->toBe(2)
+            ->and($maskSpy->maskCalls)->toBe(1)
+            ->and(rgba($frame, 15, 25))->toBe([255, 0, 0, 255])
+            ->and(rgba($frame, 18, 28))->toBe([255, 0, 0, 255])
+            ->and(rgba($frame, 14, 25))->toBe([0, 0, 0, 0])
+            ->and(rgba($frame, 19, 25))->toBe([0, 0, 0, 0]);
+
+        $holder->setTransform(Affine::translation(15.4, 25.6));
+        held($frame, FrameHolds::LAST_DRAW, list_of($root));
+        expect($outlineSpy->outlineCalls)->toBe(2)
+            ->and($maskSpy->maskCalls)->toBe(1)
+            ->and(rgba($frame, 15, 26))->toBe([255, 0, 0, 255])
+            ->and(rgba($frame, 18, 29))->toBe([255, 0, 0, 255])
+            ->and(rgba($frame, 15, 25))->toBe([0, 0, 0, 0]);
+
+        $holder->setTransform(Affine::translation(15.5, 25.5));
+        held($frame, FrameHolds::LAST_DRAW, list_of($root));
+        expect($outlineSpy->outlineCalls)->toBe(2)
+            ->and($maskSpy->maskCalls)->toBe(1)
+            ->and(rgba($frame, 16, 26))->toBe([255, 0, 0, 255])
+            ->and(rgba($frame, 19, 29))->toBe([255, 0, 0, 255])
+            ->and(rgba($frame, 15, 26))->toBe([0, 0, 0, 0])
+            ->and(rgba($frame, 16, 25))->toBe([0, 0, 0, 0]);
+
+        $holder->setTransform(Affine::translation(15.7, 25.3));
+        held($frame, FrameHolds::LAST_DRAW, list_of($root));
+        expect($outlineSpy->outlineCalls)->toBe(2)
+            ->and($maskSpy->maskCalls)->toBe(1)
+            ->and(rgba($frame, 16, 25))->toBe([255, 0, 0, 255])
+            ->and(rgba($frame, 19, 28))->toBe([255, 0, 0, 255])
+            ->and(rgba($frame, 15, 25))->toBe([0, 0, 0, 0])
+            ->and(rgba($frame, 20, 25))->toBe([0, 0, 0, 0]);
+
+        // At scale 2, a half-device-pixel group translation (10.35, 20.25 -> dev 20.7, 40.5) drops a row unless the slot snaps to (21, 41).
+        $f2 = frame(2.0);
+        $holder->setTransform(Affine::translation(10.35, 20.25));
+        held($f2, FrameHolds::NOTHING, list_of($root));
+        expect($outlineSpy->outlineCalls)->toBe(4)
+            ->and($maskSpy->maskCalls)->toBe(2)
+            ->and(rgba($f2, 21, 41))->toBe([255, 0, 0, 255])
+            ->and(rgba($f2, 28, 48))->toBe([255, 0, 0, 255])
+            ->and(rgba($f2, 20, 41))->toBe([0, 0, 0, 0])
+            ->and(rgba($f2, 21, 40))->toBe([0, 0, 0, 0]);
+
+        $holder->setTransform(Affine::translation(10.65, 20.75));
+        held($f2, FrameHolds::LAST_DRAW, list_of($root));
+        expect($outlineSpy->outlineCalls)->toBe(4)
+            ->and($maskSpy->maskCalls)->toBe(2)
+            ->and(rgba($f2, 21, 42))->toBe([255, 0, 0, 255])
+            ->and(rgba($f2, 28, 49))->toBe([255, 0, 0, 255])
+            ->and(rgba($f2, 21, 41))->toBe([0, 0, 0, 0]);
+    } finally {
+        @unlink($path);
+    }
+});
+
+it('leaves out a mask whose stride ThorVG cannot load and reports GlyphCapability::MASKS instead of throwing', function (): void {
+    $mail = new ArrayObject();
+    app('signals')->listen('engine.capability.missing.thorvg', function (CapabilityMissing $missing) use ($mail): void {
+        $mail->append([$missing->engine, $missing->capability]);
+    });
+
+    $padded = paddedStrideMaskRun(8, 8, extraStride: 4);
+    $good = bitmapRun(8, 8, left: 0, top: 0);
+    $frame = frame();
+    $response = execute($frame, scene(
+        fn (Painter $p) => $p->transform(Affine::translation(10.0, 10.0))->glyphs($padded, red()),
+        fn (Painter $p) => $p->transform(Affine::translation(40.0, 10.0))->glyphs($good, blue()),
+    ));
+
+    expect($response->missed)->toBe([GlyphCapability::MASKS])
+        ->and($mail->getArrayCopy())->toBe([['thorvg', GlyphCapability::MASKS]])
+        ->and(rgba($frame, 14, 14))->toBe([0, 0, 0, 0])
+        ->and(rgba($frame, 44, 14))->toBe([0, 0, 255, 255]);
 });

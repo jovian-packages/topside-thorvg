@@ -6,11 +6,14 @@ use Tvg_Paint;
 use Tvg_Matrix;
 use Tvg_Gradient;
 use Tvg_Color_Stop;
+use Surface\NutsAndBolts\FormatSpec;
 use Surface\Contracts\Graphics\Picture;
 use Surface\Contracts\Engines\Capability;
+use Surface\Contracts\NutsAndBolts\Image;
 use Surface\Contracts\NutsAndBolts\Paint;
 use Surface\Contracts\NutsAndBolts\Matrix;
 use Surface\Contracts\Graphics\GlyphReader;
+use Surface\Contracts\Graphics\ImageReader;
 use Surface\Contracts\NutsAndBolts\Outline;
 use Surface\Contracts\NutsAndBolts\FillRule;
 use Surface\Contracts\NutsAndBolts\GlyphRun;
@@ -21,7 +24,11 @@ use Surface\Contracts\NutsAndBolts\SolidPaint;
 use Surface\Contracts\NutsAndBolts\StrokeJoin;
 use Surface\Contracts\Engines\EngineException;
 use Surface\Contracts\NutsAndBolts\StrokeStyle;
+use Surface\Contracts\Engines\GlyphCapability;
+use Surface\Contracts\Engines\ImageCapability;
 use Surface\Contracts\Engines\EngineCapability;
+use Surface\Contracts\Images\ImageException;
+use Surface\Contracts\NutsAndBolts\ImageSampling;
 use Surface\Contracts\NutsAndBolts\GradientPaint;
 use Surface\Contracts\NutsAndBolts\GradientSpread;
 
@@ -32,15 +39,28 @@ use Surface\Contracts\NutsAndBolts\GradientSpread;
  *
  * A glyph run whose outline holds no quadratics is filled as a vector shape; a run whose outline holds quadratics or
  * whose face carries no outlines is drawn through a four-byte coverage mask attached with TVG_MASK_METHOD_ALPHA to a
- * rectangle carrying the run's solid or gradient paint, without reporting QUADRATIC_SEGMENTS.
+ * rectangle carrying the run's solid or gradient paint, without reporting QUADRATIC_SEGMENTS. A mask whose row stride
+ * is not width * 4 cannot be loaded by tvg_picture_load_raw() and is left out and reported under GlyphCapability::MASKS.
+ *
+ * An image, or a part of one, is a picture over its pixels where they lie, premultiplied in the byte order of the frame:
+ * ThorVG turns pixels in any other form to that one in their own memory (tvgSwRenderer.cpp 198-202).
  *
  * What ThorVG lacks is left out: a fill or stroke whose path holds a quadratic, and a clip whose path holds one, with
  * everything drawn under it until its restore.
  */
-class ThorVGCompiler implements PictureReader, GlyphReader
+class ThorVGCompiler implements PictureReader, GlyphReader, ImageReader
 {
-    /** @var list<Tvg_Paint> the scenes open, the picture's own first; what is drawn goes into the last */
+    /** @var list<array{Tvg_Paint, int}> the scenes open, each with its index in $specs; what is drawn goes into the last */
     protected array $open;
+
+    /**
+     * Blueprint of the scene tree built during compilation. When the picture carries no glyph masks or images, $scene
+     * alone is kept; when it carries masks, $specs lets ThorVGPicture instantiate a node with per-mask shiftable slot scenes so
+     * group fractional snapping never recompiles the picture.
+     *
+     * @var list<array{transform: ?Tvg_Matrix, clip: ?Tvg_Paint, paint: Tvg_Paint, children: list<Tvg_Paint|array{0: 'scene', 1: int}|array{0: 'mask', 1: Tvg_Paint, 2: bool, 3: float, 4: float}>, hasMask: bool}>
+     */
+    protected array $specs;
 
     /** @var array{float, float, float, float, float, float} current picture-local affine matrix */
     protected array $local = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -54,43 +74,61 @@ class ThorVGCompiler implements PictureReader, GlyphReader
     /** @var array<string, EngineCapability> */
     protected array $missed = [];
 
+    /** @var array<string, ImageException> why each image left out had no pixels, by its message */
+    protected array $refused = [];
+
     protected bool $hasMasks = false;
+
+    protected bool $hasImages = false;
+
+    /** @var list<ThorVGPixels> the images' pixels the scene borrows */
+    protected array $pixels = [];
 
     protected function __construct(
         protected readonly Tvg_Paint $scene,
         protected readonly float $scale,
-        protected readonly bool $snap,
-        protected readonly float $groupFx,
-        protected readonly float $groupFy,
+        protected readonly int $colorspace,
     ) {
-        $this->open = [$scene];
+        $this->specs = [[
+            'transform' => null,
+            'clip' => null,
+            'paint' => $scene,
+            'children' => [],
+            'hasMask' => false,
+        ]];
+        $this->open = [[$scene, 0]];
     }
 
-    public static function compile(
-        Picture $picture,
-        float $scale = 1.0,
-        bool $snap = true,
-        float $groupFx = 0.0,
-        float $groupFy = 0.0,
-        ?string $variantKey = null,
-    ): ThorVGPicture {
-        $compiler = new static(self::made(tvg_scene_new(), 'tvg_scene_new'), $scale, $snap, $groupFx, $groupFy);
+    /** @param int $colorspace of the frame: TVG_COLORSPACE_ARGB8888 or TVG_COLORSPACE_ABGR8888 */
+    public static function compile(Picture $picture, float $scale, int $colorspace): ThorVGPicture
+    {
+        $compiler = new static(self::made(tvg_scene_new(), 'tvg_scene_new'), $scale, $colorspace);
         $picture->replay($compiler);
 
-        return new ThorVGPicture($compiler->scene, $compiler->missed, $compiler->hasMasks, $variantKey);
+        return new ThorVGPicture(
+            $compiler->scene,
+            $compiler->missed,
+            $compiler->refused,
+            $compiler->hasMasks,
+            $compiler->hasImages,
+            $scale,
+            $colorspace,
+            $compiler->hasMasks || $compiler->hasImages ? $compiler->specs : null,
+            $compiler->pixels,
+        );
     }
 
-    public static function compileScene(
-        Picture $picture,
-        float $scale,
-        bool $snap,
-        float $groupFx,
-        float $groupFy,
-    ): Tvg_Paint {
-        $compiler = new static(self::made(tvg_scene_new(), 'tvg_scene_new'), $scale, $snap, $groupFx, $groupFy);
+    /**
+     * Compiles a picture that holds masks or images for another frame scale or colorspace.
+     *
+     * @return array{specs: list<array{transform: ?Tvg_Matrix, clip: ?Tvg_Paint, paint: Tvg_Paint, children: list<mixed>, hasMask: bool}>, missed: array<string, EngineCapability>, refused: array<string, ImageException>, pixels: list<ThorVGPixels>}
+     */
+    public static function compileVariant(Picture $picture, float $scale, int $colorspace): array
+    {
+        $compiler = new static(self::made(tvg_scene_new(), 'tvg_scene_new'), $scale, $colorspace);
         $picture->replay($compiler);
 
-        return $compiler->scene;
+        return ['specs' => $compiler->specs, 'missed' => $compiler->missed, 'refused' => $compiler->refused, 'pixels' => $compiler->pixels];
     }
 
     public function fill(Outline $outline, Paint $paint, FillRule $rule): void
@@ -194,25 +232,16 @@ class ThorVGCompiler implements PictureReader, GlyphReader
         {
             return;
         }
+        // tvg_picture_load_raw() has no stride parameter and reads width * 4 bytes per row
         if($mask->stride !== $mask->width * 4)
         {
-            throw new EngineException("ThorVG raw glyph masks require tightly packed 4-byte rows; got stride {$mask->stride} for width {$mask->width}.");
+            $this->missed[GlyphCapability::MASKS->value] = GlyphCapability::MASKS;
+
+            return;
         }
 
-        if($this->snap && self::isPureTranslation($this->local))
-        {
-            $devX = $this->groupFx + $this->local[4] * $this->scale;
-            $devY = $this->groupFy + $this->local[5] * $this->scale;
-            $snapDx = floor($devX + 0.5) - $devX;
-            $snapDy = floor($devY + 0.5) - $devY;
-            $x0 = ($mask->left + $snapDx) / $this->scale;
-            $y0 = ($mask->top + $snapDy) / $this->scale;
-        }
-        else
-        {
-            $x0 = $mask->left / $this->scale;
-            $y0 = $mask->top / $this->scale;
-        }
+        $x0 = $mask->left / $this->scale;
+        $y0 = $mask->top / $this->scale;
         $w = $mask->width / $this->scale;
         $h = $mask->height / $this->scale;
 
@@ -230,7 +259,65 @@ class ThorVGCompiler implements PictureReader, GlyphReader
             'tvg_paint_set_transform',
         );
         ThorVGEngine::checked(tvg_paint_set_mask_method($fill, $maskPicture, TVG_MASK_METHOD_ALPHA), 'tvg_paint_set_mask_method');
-        $this->add($fill);
+
+        foreach($this->open as [, $specId])
+        {
+            $this->specs[$specId]['hasMask'] = true;
+        }
+        $currentId = $this->open[array_key_last($this->open)][1];
+        $this->specs[$currentId]['children'][] = [
+            'mask',
+            $fill,
+            self::isPureTranslation($this->local),
+            $this->local[4],
+            $this->local[5],
+        ];
+    }
+
+    /** ThorVG reads rows of width * 4 bytes at a 4-byte aligned address. With no sampling asked it keeps its own, bilinear. */
+    public function image(Image $image, float $opacity, ?ImageSampling $sampling, ?array $part): void
+    {
+        if(! is_null($this->leftOutAt))
+        {
+            return;
+        }
+        $this->hasImages = true;
+        $format = $this->colorspace === TVG_COLORSPACE_ABGR8888 ? FormatSpec::rgba8Premultiplied() : FormatSpec::bgra8Premultiplied();
+        try
+        {
+            $memory = is_null($part) ? $image->pixels($format) : $image->part($part[0], $part[1], $part[2], $part[3], $format);
+        }
+        catch(ImageException $refused)
+        {
+            $this->refused[$refused->getMessage()] = $refused;
+
+            return;
+        }
+        if(is_null($memory) || ! $memory->format->equals($format) || $memory->address % 4 !== 0 || $memory->stride !== $memory->width * 4)
+        {
+            $this->missed[ImageCapability::IMAGES->value] = ImageCapability::IMAGES;
+
+            return;
+        }
+        $pixels = ThorVGPixels::borrow($memory);
+        $picture = self::made(tvg_picture_new(), 'tvg_picture_new');
+        ThorVGEngine::checked(
+            tvg_picture_load_raw($picture, $memory->address, $memory->width, $memory->height, $this->colorspace, is_null($pixels)),
+            'tvg_picture_load_raw',
+        );
+        if(! is_null($pixels))
+        {
+            $this->pixels[] = $pixels;
+        }
+        if(! is_null($sampling))
+        {
+            ThorVGEngine::checked(
+                tvg_picture_set_filter($picture, $sampling === ImageSampling::NEAREST ? TVG_FILTER_METHOD_NEAREST : TVG_FILTER_METHOD_BILINEAR),
+                'tvg_picture_set_filter',
+            );
+        }
+        ThorVGEngine::checked(tvg_paint_set_opacity($picture, (int) round($opacity * 255)), 'tvg_paint_set_opacity');
+        $this->add($picture);
     }
 
     public function save(): void
@@ -259,10 +346,10 @@ class ThorVGCompiler implements PictureReader, GlyphReader
             return;
         }
         $this->local = self::multiply($this->local, $matrix->toArray());
+        $tvgMatrix = self::matrix($matrix);
         $scene = self::made(tvg_scene_new(), 'tvg_scene_new');
-        ThorVGEngine::checked(tvg_paint_set_transform($scene, self::matrix($matrix)), 'tvg_paint_set_transform');
-        $this->add($scene);
-        $this->open[] = $scene;
+        ThorVGEngine::checked(tvg_paint_set_transform($scene, $tvgMatrix), 'tvg_paint_set_transform');
+        $this->openScene($scene, transform: $tvgMatrix);
     }
 
     public function clip(Outline $outline): void
@@ -281,8 +368,7 @@ class ThorVGCompiler implements PictureReader, GlyphReader
         }
         $scene = self::made(tvg_scene_new(), 'tvg_scene_new');
         ThorVGEngine::checked(tvg_paint_set_clip($scene, $clipper), 'tvg_paint_set_clip');
-        $this->add($scene);
-        $this->open[] = $scene;
+        $this->openScene($scene, clip: $clipper);
     }
 
     /**
@@ -396,7 +482,25 @@ class ThorVGCompiler implements PictureReader, GlyphReader
 
     protected function add(Tvg_Paint $paint): void
     {
-        ThorVGEngine::checked(tvg_scene_add($this->open[array_key_last($this->open)], $paint), 'tvg_scene_add');
+        [$scene, $specId] = $this->open[array_key_last($this->open)];
+        ThorVGEngine::checked(tvg_scene_add($scene, $paint), 'tvg_scene_add');
+        $this->specs[$specId]['children'][] = $paint;
+    }
+
+    protected function openScene(Tvg_Paint $scene, ?Tvg_Matrix $transform = null, ?Tvg_Paint $clip = null): void
+    {
+        [$parentScene, $parentId] = $this->open[array_key_last($this->open)];
+        ThorVGEngine::checked(tvg_scene_add($parentScene, $scene), 'tvg_scene_add');
+        $id = count($this->specs);
+        $this->specs[$id] = [
+            'transform' => $transform,
+            'clip' => $clip,
+            'paint' => $scene,
+            'children' => [],
+            'hasMask' => false,
+        ];
+        $this->specs[$parentId]['children'][] = ['scene', $id];
+        $this->open[] = [$scene, $id];
     }
 
     /**

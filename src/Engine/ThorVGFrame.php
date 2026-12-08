@@ -29,6 +29,10 @@ use Surface\Contracts\Engines\EngineCapability;
  * memory was a draw of that canvas that finished; otherwise it draws whole. A request a throw ended, or a ThorVG call
  * refused, drops the scene of the canvas that drew it, so the next request builds it again and draws whole.
  *
+ * A frame keeps the images' pixels each scene borrows, and lets them go after the paints made from them: once a walk has
+ * taken those paints out of the scene, and at the frame's end once the scene is off its canvas, which can outlive the
+ * frame as the owner of the memory it gave.
+ *
  * The width and height are pixels, and the scale is how many pixels one drawing unit covers: it is the transform of
  * each scene's root.
  */
@@ -38,11 +42,17 @@ class ThorVGFrame implements Frame
 
     protected ?Tvg_Canvas $partial;
 
-    protected ThorVGNode $partialRoot;
+    protected ?ThorVGNode $partialRoot;
 
     protected ?Tvg_Canvas $over = null;
 
     protected ?ThorVGNode $overRoot = null;
+
+    /** @var array<int, ThorVGPixels> the images' pixels the partial canvas's scene borrows */
+    protected array $partialPixels = [];
+
+    /** @var array<int, ThorVGPixels> the images' pixels the other canvas's scene borrows */
+    protected array $overPixels = [];
 
     /** Whether the last request drawn into this memory was a finished draw of the partial canvas. */
     protected bool $holdsPartial = false;
@@ -164,6 +174,7 @@ class ThorVGFrame implements Frame
             }
             try {
                 $walker = $this->walk($this->overRoot, $lists);
+                $this->overPixels = $walker->pixels();
                 $this->render($this->over, false);
             } catch (Throwable $thrown) {
                 $this->overRoot = $this->drop($this->over, $this->overRoot);
@@ -175,6 +186,7 @@ class ThorVGFrame implements Frame
 
         try {
             $walker = $this->walk($this->partialRoot, $lists);
+            $this->partialPixels = $walker->pixels();
             $full = $holds !== FrameHolds::LAST_DRAW || ! $trusted || $walker->clipChanged();
             $changed = $this->render($this->partial, $full);
         } catch (Throwable $thrown) {
@@ -186,16 +198,35 @@ class ThorVGFrame implements Frame
         return [$full ? $whole : $changed, $walker->missed()];
     }
 
-    /** Lets the canvases go. The memory lives on only while a PixelMemory that was given holds it. */
+    /**
+     * Takes each scene off its canvas, then lets the canvases and the images' pixels go. The memory lives on only while
+     * a PixelMemory that was given holds it.
+     */
     public function release(): void
     {
         if(! is_null($this->memory))
         {
+            foreach([[$this->partial, $this->partialRoot], [$this->over, $this->overRoot]] as [$canvas, $root])
+            {
+                if(! is_null($canvas) && ! is_null($root))
+                {
+                    tvg_canvas_remove($canvas, $root->paint);
+                }
+            }
+            unset($canvas, $root);
+            $this->partialRoot = null;
+            $this->overRoot = null;
+            $this->partialPixels = [];
+            $this->overPixels = [];
             $this->memory = null;
             $this->partial = null;
             $this->over = null;
-            $this->overRoot = null;
         }
+    }
+
+    public function __destruct()
+    {
+        $this->release();
     }
 
     protected function kept(): PixelMemory
@@ -204,14 +235,16 @@ class ThorVGFrame implements Frame
     }
 
     /** @param list<DrawList> $lists */
-    protected function walk(ThorVGNode $root, array $lists): ThorVGWalker
+    protected function walk(?ThorVGNode $root, array $lists): ThorVGWalker
     {
-        $walker = new ThorVGWalker($root, $this->engine->kept, $this->scale);
+        $root ?? throw new EngineException('This frame was released.');
+        $walker = new ThorVGWalker($root, $this->engine->kept, $this->scale, $this->colorspace);
         foreach($lists as $list)
         {
             $list->read($walker);
         }
         $walker->finish();
+        $this->engine->reportRefused($walker->refused());
 
         return $walker;
     }
@@ -259,9 +292,12 @@ class ThorVGFrame implements Frame
     }
 
     /** The scene of $canvas dropped and a new, empty one in its place. */
-    protected function drop(?Tvg_Canvas $canvas, ThorVGNode $root): ThorVGNode
+    protected function drop(?Tvg_Canvas $canvas, ?ThorVGNode $root): ThorVGNode
     {
-        $canvas ?? throw new EngineException('This frame was released.');
+        if(is_null($canvas) || is_null($root))
+        {
+            throw new EngineException('This frame was released.');
+        }
         ThorVGEngine::checked(tvg_canvas_remove($canvas, $root->paint), 'tvg_canvas_remove');
 
         return $this->root($canvas);

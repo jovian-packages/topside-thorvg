@@ -3,6 +3,7 @@
 namespace Jovian\Rendering\ThorVG\Engine;
 
 use Tvg_Paint;
+use Tvg_Matrix;
 use WeakReference;
 use Surface\Contracts\Graphics\Group;
 use Surface\Contracts\Graphics\Picture;
@@ -12,7 +13,7 @@ use Surface\Contracts\NutsAndBolts\Outline;
  * One place in a frame's kept scene: a group, or one occurrence of a picture. Its paint is ThorVG's scene for it,
  * and a group's children are held in $container, which is its own scene or, when it has a clip, the clipped scene
  * inside it. A group keeps the transform, opacity and clip it was last drawn with, so a request changes only what
- * differs.
+ * differs. A picture carrying glyph masks keeps its shiftable slot scenes and the enclosing group's snap state.
  */
 class ThorVGNode
 {
@@ -24,16 +25,22 @@ class ThorVGNode
 
     public float $opacity = 1.0;
 
+    /** @var array{bool, float, float}|null the group snap state last applied to $maskSlots */
+    public ?array $maskSnap = null;
+
     /** @var WeakReference<Group|Picture>|null what the node is for, held weakly so the application's tree alone keeps it; null for a frame's root */
     protected readonly ?WeakReference $of;
 
-    /** @param Outline|null $clip the group's clip, the object it was made with */
+    /**
+     * @param Outline|null $clip the group's clip, the object it was made with
+     * @param list<array{Tvg_Paint, bool, float, float}> $maskSlots each mask's slot scene, whether its picture-local transform is a pure translation, and its local tx, ty
+     */
     public function __construct(
         Group|Picture|null $of,
         public readonly Tvg_Paint $paint,
         public readonly Tvg_Paint $container,
         public readonly ?Outline $clip = null,
-        public readonly ?string $maskKey = null,
+        public readonly array $maskSlots = [],
     ) {
         $this->of = is_null($of) ? null : WeakReference::create($of);
     }
@@ -42,6 +49,43 @@ class ThorVGNode
     public function isFor(Group|Picture $of): bool
     {
         return $this->of?->get() === $of;
+    }
+
+    /**
+     * Updates each mask slot's subpixel snap translation for the enclosing group's transform without recompiling or
+     * re-duplicating the picture.
+     */
+    public function snapMasks(float $scale, bool $groupPure, float $groupFx, float $groupFy): void
+    {
+        if($this->maskSlots === [])
+        {
+            return;
+        }
+        $state = [$groupPure, $groupFx, $groupFy];
+        if($this->maskSnap === $state)
+        {
+            return;
+        }
+        foreach($this->maskSlots as [$slot, $pureLocal, $localTx, $localTy])
+        {
+            if($groupPure && $pureLocal)
+            {
+                $devX = $groupFx + $localTx * $scale;
+                $devY = $groupFy + $localTy * $scale;
+                $snapDx = (floor($devX + 0.5) - $devX) / $scale;
+                $snapDy = (floor($devY + 0.5) - $devY) / $scale;
+            }
+            else
+            {
+                $snapDx = 0.0;
+                $snapDy = 0.0;
+            }
+            ThorVGEngine::checked(
+                tvg_paint_set_transform($slot, new Tvg_Matrix(1.0, 0.0, $snapDx, 0.0, 1.0, $snapDy, 0.0, 0.0, 1.0)),
+                'tvg_paint_set_transform',
+            );
+        }
+        $this->maskSnap = $state;
     }
 
     /** A node's key among its siblings: what it is for and which occurrence of it. */
